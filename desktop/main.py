@@ -163,6 +163,7 @@ from browser_monitor import (is_browser_running, kill_browsers, is_roblox_runnin
 import roblox_lock
 import app_tracker
 from app_tracker import UsageTracker, force_close_by_name, PROTECTED as APP_PROTECTED
+import youtube_guard
 from timer_manager import TimerManager, TimerState
 from password_dialog import PasswordDialog
 from settings_dialog import SettingsDialog
@@ -730,9 +731,19 @@ def _block_adult_url(url: str, domain: str, reason: str):
 
 
 def _check_and_block_if_adult(url: str, title: str, domain: str, visited_at: str):
-    """Background thread: run Gemini classification; block if adult."""
+    """Background thread: run Gemini classification; block if adult.
+
+    Blocking happens BEFORE the history write. The write used to come first, so
+    a locked history file silently skipped the block (2026-11-27).
+    """
     try:
         result = classify(url, title, domain, gemini=True)
+    except Exception as e:
+        log.error('[adult_check_bg] classify failed: %s', e)
+        return
+    if result.get('is_flagged') and result.get('category') == 'adult':
+        _block_adult_url(url, domain, result.get('reason', 'Adult content (Gemini)'))
+    try:
         update_classification(
             url, visited_at,
             1 if result.get('is_flagged') else 0,
@@ -740,10 +751,36 @@ def _check_and_block_if_adult(url: str, title: str, domain: str, visited_at: str
             result.get('reason', ''),
             result.get('severity', 'low'),
         )
-        if result.get('is_flagged') and result.get('category') == 'adult':
-            _block_adult_url(url, domain, result.get('reason', 'Adult content (Gemini)'))
     except Exception as e:
-        log.error('[adult_check_bg] %s', e)
+        log.error('[adult_check_bg] history update failed (block unaffected): %s', e)
+
+
+# ── YouTube restrictions ──────────────────────────────────────────────────────
+def _block_youtube(url: str, kind: str, reason: str):
+    """Close the browser for a YouTube rule hit.
+
+    Shorts are a policy block, not an adult judgement, so they are only logged:
+    reporting them to blocked_attempts would email the parent "adult site
+    blocked" for every Lego Short. Title and channel hits ARE reported.
+    """
+    log.warning('[youtube] %s — %s', reason, url[:120])
+    kill_browsers()
+    if kind in ('title', 'channel'):
+        threading.Thread(
+            target=lambda: supabase_sync.push_blocked_attempt('youtube.com', url, reason),
+            daemon=True,
+        ).start()
+
+
+def _youtube_deep_check(url: str):
+    """Background: look up the video's REAL title and channel via oEmbed (the
+    window title can still be the previous page's) and block if restricted."""
+    try:
+        hit = youtube_guard.deep_check(url, config)
+        if hit:
+            _block_youtube(url, hit[0], hit[1])
+    except Exception as e:
+        log.error('[youtube] deep check failed: %s', e)
 
 
 def _on_url_from_watcher(url: str, title: str, domain: str, visited_at: str, is_incognito: bool = False):
@@ -754,28 +791,45 @@ def _on_url_from_watcher(url: str, title: str, domain: str, visited_at: str, is_
                 daemon=True,
             ).start()
 
+        # ── Safety checks FIRST. None of these may depend on the history file:
+        #    the old order (save, then check) meant a locked DB skipped the
+        #    adult check entirely — 118 pages in one afternoon.
+        yt_hit = None
+        if youtube_guard.is_youtube(url):
+            yt_hit = youtube_guard.quick_check(url, title, config)
+            if yt_hit:
+                _block_youtube(url, yt_hit[0], yt_hit[1])
+            elif youtube_guard.video_id(url):
+                threading.Thread(target=_youtube_deep_check, args=(url,),
+                                 daemon=True).start()
+
         # Fast classification (no Gemini — instant)
         fast_result = classify(url, title, domain, gemini=False)
-        insert_urls([(
-            url, title, domain, visited_at,
-            1 if fast_result.get('is_flagged') else 0,
-            fast_result.get('category', 'unclassified'),
-            fast_result.get('reason', ''),
-            fast_result.get('severity', 'low'),
-        )])
 
         # If fast path already flagged as adult → block now, no need for Gemini
-        if fast_result.get('is_flagged') and fast_result.get('category') == 'adult':
+        adult_now = fast_result.get('is_flagged') and fast_result.get('category') == 'adult'
+        if adult_now and not yt_hit:
             _block_adult_url(url, domain, fast_result.get('reason', 'Adult content'))
-            return
 
         # For unknown domains, run Gemini check in background
-        if fast_result.get('category') == 'unclassified':
+        if not adult_now and fast_result.get('category') == 'unclassified':
             threading.Thread(
                 target=_check_and_block_if_adult,
                 args=(url, title, domain, visited_at),
                 daemon=True,
             ).start()
+
+        # ── History record LAST, and its failure is non-fatal.
+        try:
+            insert_urls([(
+                url, title, domain, visited_at,
+                1 if fast_result.get('is_flagged') else 0,
+                fast_result.get('category', 'unclassified'),
+                fast_result.get('reason', ''),
+                fast_result.get('severity', 'low'),
+            )])
+        except Exception as e:
+            log.error('[url_watcher_cb] history insert failed (checks unaffected): %s', e)
     except Exception as e:
         log.error('[url_watcher_cb] %s', e)
 
@@ -1295,9 +1349,22 @@ def action_settings(icon, item):
 # ── Tray setup ────────────────────────────────────────────────────────────────
 def on_tray_ready(icon):
     icon.visible = True
-    init_db()
+    try:
+        init_db()
+    except Exception as e:
+        # History is a record, not a safety control: never let it stop startup.
+        log.error('[startup] history database init failed: %s', e)
     log.info('[startup] elevated=%s roblox_locked=%s',
              roblox_lock.is_elevated(), roblox_lock.is_locked())
+    # YouTube Strict Restricted Mode + Shorts URL block, re-applied on every
+    # start so it holds even if setup never ran these steps on this PC.
+    try:
+        applied = youtube_guard.apply_browser_policies(config)
+        log.info('[startup] YouTube policies applied for %s (restricted=%s, block_shorts=%s)',
+                 applied or 'none', config.get('youtube_restricted_mode', True),
+                 config.get('youtube_block_shorts', True))
+    except Exception as e:
+        log.warning('[startup] YouTube policies failed: %s', e)
     # Restore today's leftover time BEFORE the watch loops start, so a reboot
     # can't hand out a fresh allowance.
     _load_timer_state()

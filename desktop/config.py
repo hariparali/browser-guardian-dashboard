@@ -17,6 +17,12 @@ DEFAULT_CONFIG = {
     'auto_close_seconds': 30,
     'roblox_warning_seconds': 60,  # save-your-progress warning before Roblox is force-closed
     'enforcement_interval_secs': 30,  # safety-net poll: kill Chrome/Roblox if used while expired
+    # YouTube (see youtube_guard.py). Built-in word/channel lists live in code;
+    # these two lists ADD to them, so future builds can still improve defaults.
+    'youtube_block_shorts': True,
+    'youtube_restricted_mode': True,
+    'youtube_extra_blocked_words': [],
+    'youtube_extra_blocked_channels': [],
     'supabase_url': '',
     'supabase_key': '',
     'gemini_api_key': '',
