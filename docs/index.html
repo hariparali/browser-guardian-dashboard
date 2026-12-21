@@ -902,6 +902,7 @@ const TV_APPS = {
   'com.pomelogames.MarsGame': 'Mars: Mars',
 };
 let TV = null;
+let TV_HB = null;   // "box is on" heartbeat from the parent profile, once a minute
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g,
@@ -967,6 +968,7 @@ function renderTv() {
   }
   const ageMs = Date.now() - new Date(t.last_updated).getTime();
   const online = ageMs < 45000;
+  const hbFresh = !!TV_HB && (Date.now() - new Date(TV_HB.last_updated).getTime()) < 150000;
   const kid = t.android_user !== 0;
   const total = (t.limit_mins || 0) + (t.bonus_mins || 0);
   const usedMin = tvMins(t.used_secs);
@@ -981,7 +983,7 @@ function renderTv() {
     ? '<span class="tv-pill pill-kid">Kichu’s profile</span>'
     : `<span class="tv-pill pill-parent">Parent profile ${t.guard_unlocked ? '(unlocked)' : '(locked)'}</span>`;
   const since = t.fg_since ? Math.max(0, Math.round((Date.now() - new Date(t.fg_since).getTime()) / 60000)) : null;
-  const nowLine = !online ? 'TV is off or offline'
+  const nowLine = !online ? (hbFresh ? 'Limiter not reporting' : 'TV is off or offline')
     : (t.fg_label ? `<b>${esc(t.fg_label)}</b>${since !== null ? ` &middot; ${since} min` : ''}` : '&mdash;');
   const paused = t.state === 'paused';
   const blocked = new Set(t.blocked_apps || []);
@@ -998,7 +1000,15 @@ function renderTv() {
             <td class="app-used">${tvMins(secs)} min</td><td style="text-align:right">${btn}</td></tr>`;
   }).join('');
 
-  document.getElementById('tvBody').innerHTML = `
+  // Tamper alarm: the box says it is on, but the time limiter has gone quiet for 2+ minutes.
+  const tamper = hbFresh && ageMs > 120000;
+  const tamperBanner = tamper ? `
+    <div style="background:#c62828;color:#fff;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-weight:600">
+      &#x26A0;&#xFE0F; The TV box is ON but My TV Time has not reported for ${Math.round(ageMs / 60000)} min.
+      The limiter may have been removed or switched off in Kichu&rsquo;s profile &mdash; check the TV.
+    </div>` : '';
+
+  document.getElementById('tvBody').innerHTML = tamperBanner + `
     <div class="tv-head">
       <span class="dot ${online ? 'dot-online' : 'dot-offline'}"></span>
       <span class="tv-name">&#x1F4FA; ${esc(t.device_name || 'Living room TV')}</span>
@@ -1057,8 +1067,9 @@ async function loadTv() {
   const a = document.activeElement;
   if (a && (a.id === 'tvMsg' || a.id === 'tvLimit')) return;
   try {
-    const rows = await sbFetch('tv_status', `device_id=eq.${TV_ID}&limit=1`);
-    TV = rows[0] || null;
+    const rows = await sbFetch('tv_status', `device_id=in.(${TV_ID},${TV_ID}-hb)`);
+    TV = rows.find(r => r.device_id === TV_ID) || null;
+    TV_HB = rows.find(r => r.device_id === `${TV_ID}-hb`) || null;
     renderTv();
   } catch (e) {
     document.getElementById('tvBody').innerHTML =
