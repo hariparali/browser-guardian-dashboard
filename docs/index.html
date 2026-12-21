@@ -172,6 +172,38 @@
     .last-seen { font-size: .75rem; color: #999; margin-top: 8px; }
     .no-devices { padding: 18px; text-align: center; color: #aaa; font-size: .9rem; }
 
+    /* Living room TV */
+    .tv-card { border-left: 5px solid #6a1b9a; }
+    .tv-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+    .tv-name { font-size: 1.05rem; font-weight: 700; color: #4a148c; }
+    .tv-pill { padding: 2px 10px; border-radius: 12px; font-size: .75rem; font-weight: 700; }
+    .pill-kid { background: #ede7f6; color: #4527a0; }
+    .pill-parent { background: #fff3e0; color: #e65100; }
+    .pill-ok { background: #e8f5e9; color: #2e7d32; }
+    .pill-bad { background: #ffebee; color: #c62828; }
+    .pill-warn { background: #fff8e1; color: #f57f17; }
+    .tv-grid { display: grid; grid-template-columns: minmax(200px, 1fr) 2fr; gap: 18px; }
+    @media (max-width: 700px) { .tv-grid { grid-template-columns: 1fr; } }
+    .tv-big { font-size: 2.2rem; font-weight: 800; color: #4a148c; font-variant-numeric: tabular-nums; line-height: 1.1; }
+    .tv-sub { color: #666; font-size: .85rem; margin-top: 4px; }
+    .tv-now { margin-top: 10px; font-size: .9rem; }
+    .tv-now b { color: #4a148c; }
+    .tv-bar-wrap { background: #eee; border-radius: 8px; height: 9px; overflow: hidden; margin-top: 8px; }
+    .tv-bar { height: 100%; background: #7e57c2; }
+    .tv-bar.over { background: #ef5350; }
+    .tv-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; align-items: center; }
+    .btn-tv { padding: 6px 12px; font-size: .8rem; font-weight: 700; border-radius: 6px; cursor: pointer;
+              background: #ede7f6; color: #4527a0; border: 1px solid #b39ddb; }
+    .btn-tv:hover { background: #d1c4e9; }
+    .btn-tv:disabled { opacity: .45; cursor: default; }
+    .btn-tv.red { background: #ffebee; color: #c62828; border-color: #ef9a9a; }
+    .btn-tv.green { background: #e8f5e9; color: #2e7d32; border-color: #a5d6a7; }
+    .tv-apps { width: 100%; border-collapse: collapse; font-size: .84rem; }
+    .tv-apps td { padding: 6px 8px; border-bottom: 1px solid #f3e5f5; }
+    .tv-apps tr:last-child td { border-bottom: none; }
+    .tv-input { width: 64px; padding: 5px 6px; border: 1px solid #b39ddb; border-radius: 5px; font-size: .8rem; }
+    .tv-note { font-size: .78rem; color: #999; margin-top: 8px; }
+
     #setupPanel { display: none; }
     #mainPanel  { display: none; }
   </style>
@@ -211,6 +243,11 @@
 
   <!-- Main dashboard -->
   <div id="mainPanel">
+
+    <!-- Living room TV (Mi Box) -->
+    <div class="card tv-card" id="tvCard">
+      <div id="tvBody"><div class="no-devices">Loading TV&#8230;</div></div>
+    </div>
 
     <!-- Device control -->
     <div class="card" id="deviceCard">
@@ -851,9 +888,189 @@ async function unblockAll(btn) {
   }
 }
 
+// ── Living room TV (Mi Box "My TV Time") ───────────────────────────────────
+// Status is read from tv_status. Commands go ONLY through the tv_command()
+// database function, which checks the dashboard password (docs/tv_setup.sql);
+// direct inserts of TV commands with the public key are refused by the database.
+const TV_ID = 'tv-livingroom';
+const TV_APPS = {
+  'com.google.android.youtube.tv': 'YouTube',
+  'com.amazon.amazonvideo.livingroom': 'Prime Video',
+  'in.startv.hotstar': 'JioHotstar',
+  'com.vectorunit.purple.googleplay': 'BB Racing',
+  'com.divmob.ageofheroes.braveheroes.battleheroes.epicheroeswar.epicheroes.en': 'Epic Heroes War',
+  'com.pomelogames.MarsGame': 'Mars: Mars',
+};
+let TV = null;
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g,
+    c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function tvPassword(forceAsk) {
+  let pw = null;
+  try { pw = forceAsk ? null : localStorage.getItem('tvPw'); } catch (e) {}
+  if (!pw) {
+    pw = prompt('Dashboard password for the TV controls:');
+    if (!pw) return null;
+    try { localStorage.setItem('tvPw', pw); } catch (e) {}
+  }
+  return pw;
+}
+
+async function tvSend(command, params, btn, confirmText) {
+  if (confirmText && !confirm(confirmText)) return;
+  let pw = tvPassword(false);
+  if (!pw) return;
+  const old = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.textContent = '…'; }
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const resp = await fetch(`${SUPABASE_URL}/rest/v1/rpc/tv_command`, {
+        method: 'POST',
+        headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`,
+                   'Content-Type': 'application/json' },
+        body: JSON.stringify({ p_password: pw, p_device: TV_ID, p_command: command, p_params: params || {} }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+      const r = await resp.json();
+      if (r === 'ok') {
+        if (btn) { btn.textContent = '✓'; setTimeout(() => { btn.disabled = false; btn.innerHTML = old; loadTv(); }, 2500); }
+        return;
+      }
+      if (r === 'wrong' && attempt === 0) {
+        try { localStorage.removeItem('tvPw'); } catch (e) {}
+        pw = tvPassword(true);
+        if (!pw) break;
+        continue;
+      }
+      const msgs = { wrong: 'Wrong password.', locked: 'Too many wrong passwords — locked for 15 minutes.',
+                     not_configured: 'Password not set up yet — run docs/tv_setup.sql in Supabase.' };
+      alert(msgs[r] || ('TV command refused: ' + r));
+      break;
+    }
+  } catch (e) {
+    alert('Error: ' + e.message);
+  }
+  if (btn) { btn.disabled = false; btn.innerHTML = old; }
+}
+
+function tvMins(secs) { return Math.max(0, Math.round((secs || 0) / 60)); }
+
+function renderTv() {
+  const el = document.getElementById('tvBody');
+  const t = TV;
+  if (!t) {
+    el.innerHTML = '<div class="no-devices">The TV has not reported in yet.</div>';
+    return;
+  }
+  const ageMs = Date.now() - new Date(t.last_updated).getTime();
+  const online = ageMs < 45000;
+  const kid = t.android_user !== 0;
+  const total = (t.limit_mins || 0) + (t.bonus_mins || 0);
+  const usedMin = tvMins(t.used_secs);
+  const leftMin = tvMins(t.remaining_secs);
+  const pct = total ? Math.min(100, Math.round(usedMin / total * 100)) : 0;
+  const stateMap = {
+    ok: ['pill-ok', 'Allowed'], timesup: ['pill-bad', "Time's up"], paused: ['pill-bad', 'Paused'],
+    cutoff: ['pill-warn', 'After 11pm'], screen_off: ['pill-warn', 'Screen off'],
+  };
+  const st = stateMap[t.state] || ['pill-warn', esc(t.state || '?')];
+  const profilePill = kid
+    ? '<span class="tv-pill pill-kid">Kichu’s profile</span>'
+    : `<span class="tv-pill pill-parent">Parent profile ${t.guard_unlocked ? '(unlocked)' : '(locked)'}</span>`;
+  const since = t.fg_since ? Math.max(0, Math.round((Date.now() - new Date(t.fg_since).getTime()) / 60000)) : null;
+  const nowLine = !online ? 'TV is off or offline'
+    : (t.fg_label ? `<b>${esc(t.fg_label)}</b>${since !== null ? ` &middot; ${since} min` : ''}` : '&mdash;');
+  const paused = t.state === 'paused';
+  const blocked = new Set(t.blocked_apps || []);
+  const appSecs = t.app_secs || {};
+
+  const rows = Object.keys(TV_APPS).map(pkg => {
+    const secs = (appSecs[pkg] && appSecs[pkg].secs) || 0;
+    const isBlocked = blocked.has(pkg);
+    const live = online && kid && t.fg_package === pkg ? ' <span class="tag-live">&#x25CF; NOW</span>' : '';
+    const btn = isBlocked
+      ? `<button class="btn-tv green" onclick="tvSend('unblock',{pkg:'${pkg}'},this)">Unblock</button>`
+      : `<button class="btn-tv red" onclick="tvSend('block',{pkg:'${pkg}'},this,'Switch off ${TV_APPS[pkg]} for the rest of today?')">Block today</button>`;
+    return `<tr><td><b>${TV_APPS[pkg]}</b>${live}${isBlocked ? ' <span class="st-block">BLOCKED TODAY</span>' : ''}</td>
+            <td class="app-used">${tvMins(secs)} min</td><td style="text-align:right">${btn}</td></tr>`;
+  }).join('');
+
+  document.getElementById('tvBody').innerHTML = `
+    <div class="tv-head">
+      <span class="dot ${online ? 'dot-online' : 'dot-offline'}"></span>
+      <span class="tv-name">&#x1F4FA; ${esc(t.device_name || 'Living room TV')}</span>
+      ${profilePill}
+      <span class="tv-pill ${st[0]}">${st[1]}</span>
+      <span style="margin-left:auto;font-size:.75rem;color:#999">Last seen ${secsAgo(t.last_updated)}</span>
+    </div>
+    <div class="tv-grid">
+      <div>
+        <div class="tv-big">${leftMin} min left</div>
+        <div class="tv-sub">Used ${usedMin} of ${total} min today${t.bonus_mins ? ` (incl. +${t.bonus_mins} extra)` : ''}</div>
+        <div class="tv-bar-wrap"><div class="tv-bar ${pct >= 100 ? 'over' : ''}" style="width:${pct}%"></div></div>
+        <div class="tv-now">On screen: ${nowLine}</div>
+      </div>
+      <div>
+        <div class="tv-actions">
+          <button class="btn-tv" onclick="tvSend('add',{minutes:15},this)">+15m</button>
+          <button class="btn-tv" onclick="tvSend('add',{minutes:30},this)">+30m</button>
+          <button class="btn-tv" onclick="tvSend('add',{minutes:60},this)">+60m</button>
+          ${paused
+            ? `<button class="btn-tv green" onclick="tvSend('resume',{},this)">&#x25B6; Resume TV</button>`
+            : `<button class="btn-tv red" onclick="tvSend('pause',{},this,'Pause all TV apps now?')">&#x23F8; Pause TV</button>`}
+          ${kid ? '' : `<button class="btn-tv" onclick="tvSend('to_kid_profile',{},this,'Send the TV back to Kichu\\u2019s profile now?')">&#x21AA; Back to Kichu’s profile</button>`}
+        </div>
+        <div class="tv-actions">
+          Daily limit <input class="tv-input" id="tvLimit" type="number" min="5" max="600" value="${t.limit_mins || 60}"> min
+          <button class="btn-tv" onclick="tvSetLimit(this)">Save</button>
+          <button class="btn-tv" onclick="tvSend('reset',{},this,'Reset today\\u2019s used minutes to zero?')">Reset today</button>
+        </div>
+        <div class="msg-row" style="margin-top:0">
+          <input class="msg-input" id="tvMsg" type="text" maxlength="200" placeholder="Message to show on the TV&#8230;">
+          <button class="btn-msg" style="background:#6a1b9a" onclick="tvMessage(this)">&#x1F4AC; Send</button>
+        </div>
+      </div>
+    </div>
+    <table class="tv-apps" style="margin-top:12px"><tbody>${rows}</tbody></table>
+    <div class="tv-note">VLC is free (not counted). Counted apps share one daily allowance; nothing counted works 11pm–6am.
+      ${kid ? '' : ' The TV is in the parent profile — time figures are from the last time Kichu’s profile was active; time/limit changes apply when it switches back.'}</div>`;
+}
+
+function tvSetLimit(btn) {
+  const v = parseInt(document.getElementById('tvLimit').value, 10);
+  if (!v || v < 5 || v > 600) { alert('Enter a limit between 5 and 600 minutes.'); return; }
+  tvSend('set_limit', { minutes: v }, btn, `Set the daily TV limit to ${v} minutes?`);
+}
+
+function tvMessage(btn) {
+  const input = document.getElementById('tvMsg');
+  const text = (input.value || '').trim();
+  if (!text) { input.focus(); return; }
+  tvSend('message', { text }, btn).then(() => { input.value = ''; });
+}
+
+async function loadTv() {
+  // Don't redraw while the parent is typing in the card.
+  const a = document.activeElement;
+  if (a && (a.id === 'tvMsg' || a.id === 'tvLimit')) return;
+  try {
+    const rows = await sbFetch('tv_status', `device_id=eq.${TV_ID}&limit=1`);
+    TV = rows[0] || null;
+    renderTv();
+  } catch (e) {
+    document.getElementById('tvBody').innerHTML =
+      `<div class="no-devices" style="color:#c62828">TV: ${esc(e.message)}</div>`;
+  }
+}
+
 // ── Boot ──────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
   init();
+  loadTv();
+  setInterval(loadTv, 10000);
   loadDevices();
   loadBlockedAttempts();
   loadApps();
