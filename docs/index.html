@@ -900,6 +900,7 @@ const TV_APPS = {
   'com.vectorunit.purple.googleplay': 'BB Racing',
   'com.divmob.ageofheroes.braveheroes.battleheroes.epicheroeswar.epicheroes.en': 'Epic Heroes War',
   'com.pomelogames.MarsGame': 'Mars: Mars',
+  'org.videolan.vlc': 'VLC (movies)',
 };
 let TV = null;
 let TV_HB = null;   // "box is on" heartbeat from the parent profile, once a minute
@@ -996,8 +997,13 @@ function renderTv() {
     const btn = isBlocked
       ? `<button class="btn-tv green" onclick="tvSend('unblock',{pkg:'${pkg}'},this)">Unblock</button>`
       : `<button class="btn-tv red" onclick="tvSend('block',{pkg:'${pkg}'},this,'Switch off ${TV_APPS[pkg]} for the rest of today?')">Block today</button>`;
+    // Per-app rule; only offered once the TV runs app v1.4+, which reports a mode for each app.
+    const mode = appSecs[pkg] && appSecs[pkg].mode;
+    const rule = mode ? `<select class="rule-sel tv-mode" aria-label="Rule for ${TV_APPS[pkg]}" onchange="tvSetMode('${pkg}',this)">
+      ${[['counted', 'Counted'], ['free', 'Free'], ['off', 'Always off']].map(([v, l]) =>
+        `<option value="${v}"${v === mode ? ' selected' : ''}>${l}</option>`).join('')}</select>` : '';
     return `<tr><td><b>${TV_APPS[pkg]}</b>${live}${isBlocked ? ' <span class="st-block">BLOCKED TODAY</span>' : ''}</td>
-            <td class="app-used">${tvMins(secs)} min</td><td style="text-align:right">${btn}</td></tr>`;
+            <td class="app-used">${tvMins(secs)} min</td><td>${rule}</td><td style="text-align:right">${btn}</td></tr>`;
   }).join('');
 
   // Tamper alarm: the box says it is on, but the time limiter has gone quiet for 2+ minutes.
@@ -1045,7 +1051,7 @@ function renderTv() {
       </div>
     </div>
     <table class="tv-apps" style="margin-top:12px"><tbody>${rows}</tbody></table>
-    <div class="tv-note">VLC is free (not counted). Counted apps share one daily allowance; nothing counted works 11pm–6am.
+    <div class="tv-note">Counted apps share one daily allowance. Free apps use no minutes. Nothing works 11pm\u20136am.
       ${kid ? '' : ' The TV is in the parent profile — time figures are from the last time Kichu’s profile was active; time/limit changes apply when it switches back.'}</div>`;
 }
 
@@ -1053,6 +1059,14 @@ function tvSetLimit(btn) {
   const v = parseInt(document.getElementById('tvLimit').value, 10);
   if (!v || v < 5 || v > 600) { alert('Enter a limit between 5 and 600 minutes.'); return; }
   tvSend('set_limit', { minutes: v }, btn, `Set the daily TV limit to ${v} minutes?`);
+}
+
+async function tvSetMode(pkg, sel) {
+  const mode = sel.value;
+  sel.blur();
+  await tvSend('set_limit', { pkg, mode }, null);
+  // The TV answers with its real rules within ~10 s, so a refused change snaps back.
+  setTimeout(loadTv, 10000);
 }
 
 function tvMessage(btn) {
@@ -1065,7 +1079,7 @@ function tvMessage(btn) {
 async function loadTv() {
   // Don't redraw while the parent is typing in the card.
   const a = document.activeElement;
-  if (a && (a.id === 'tvMsg' || a.id === 'tvLimit')) return;
+  if (a && (a.id === 'tvMsg' || a.id === 'tvLimit' || a.classList.contains('tv-mode'))) return;
   try {
     const rows = await sbFetch('tv_status', `device_id=in.(${TV_ID},${TV_ID}-hb)`);
     TV = rows.find(r => r.device_id === TV_ID) || null;
