@@ -809,6 +809,17 @@ async function saveRule(deviceId, exeName, safeId, btn) {
       is_game: (APP_RULES[`${deviceId}|${exeName}`] || {}).is_game || false,
       updated_at: new Date().toISOString(),
     });
+    // A rule change alone does not lift a launch-block already on the PC (from
+    // the Block button, or a limit that ran out earlier today), so lift it too.
+    // If the app is still over its limit, the PC simply closes it again.
+    if (action !== 'block') {
+      await sbPost('remote_commands', {
+        device_id: deviceId,
+        command: 'unblock_app',
+        params: { exe_name: exeName },
+        status: 'pending',
+      });
+    }
     btn.textContent = '✓';
     setTimeout(() => { btn.disabled = false; btn.textContent = old; loadApps(); }, 1500);
   } catch (e) {
